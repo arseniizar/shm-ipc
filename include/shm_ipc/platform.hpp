@@ -22,6 +22,14 @@ inline std::uint64_t monotonic_time_ns() noexcept {
         static_cast<std::uint64_t>(ts.tv_nsec);
 }
 
+inline void cpu_pause() noexcept {
+    #if defined(__x86_64__) || defined(_M_X64)
+        asm volatile("pause" ::: "memory");
+    #elif defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+    #endif
+}
+
 }
 
 #endif
