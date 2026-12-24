@@ -15,38 +15,55 @@ endif()
 
 find_package(Threads REQUIRED)
 
-add_library(shm_ipc INTERFACE)
-target_include_directories(shm_ipc INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_features(shm_ipc INTERFACE cxx_std_20)
+add_library(shm_ipc STATIC
+    src/shm_region.cpp
+)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(shm_ipc PRIVATE src/platform_linux.cpp)
+elseif(APPLE)
+    target_sources(shm_ipc PRIVATE src/platform_macos.cpp)
+else()
+    message(FATAL_ERROR "Unsupported platform: shm-ipc targets Linux and macOS (POSIX)")
+endif()
+
+target_include_directories(shm_ipc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(shm_ipc PUBLIC cxx_std_20)
+target_link_libraries(shm_ipc PUBLIC Threads::Threads)
 
 if(UNIX AND NOT APPLE)
-    target_compile_definitions(shm_ipc INTERFACE _GNU_SOURCE)
+    target_compile_definitions(shm_ipc PUBLIC _GNU_SOURCE)
     find_library(RT_LIBRARY rt)
     if(RT_LIBRARY)
-        target_link_libraries(shm_ipc INTERFACE ${RT_LIBRARY})
+        target_link_libraries(shm_ipc PUBLIC ${RT_LIBRARY})
     endif()
+endif()
+
+target_compile_options(shm_ipc PRIVATE
+    -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wnull-dereference
+)
+
+if(SHM_IPC_ENABLE_ASAN)
+    target_compile_options(shm_ipc PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(shm_ipc PUBLIC -fsanitize=address,undefined)
+elseif(SHM_IPC_ENABLE_TSAN)
+    target_compile_options(shm_ipc PUBLIC -fsanitize=thread -fno-omit-frame-pointer)
+    target_link_options(shm_ipc PUBLIC -fsanitize=thread)
 endif()
 
 enable_testing()
 
-function(shm_ipc_apply_flags target_name)
-    target_link_libraries(${target_name} PRIVATE shm_ipc Threads::Threads)
+function(shm_ipc_apply_warnings target_name)
     target_compile_options(${target_name} PRIVATE
         -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wnull-dereference
     )
-    if(SHM_IPC_ENABLE_ASAN)
-        target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-        target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
-    elseif(SHM_IPC_ENABLE_TSAN)
-        target_compile_options(${target_name} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
-        target_link_options(${target_name} PRIVATE -fsanitize=thread)
-    endif()
 endfunction()
 
 function(shm_ipc_add_test name)
     set(target_name "test_${name}")
     add_executable(${target_name} "tests/test_${name}.cpp")
-    shm_ipc_apply_flags(${target_name})
+    target_link_libraries(${target_name} PRIVATE shm_ipc)
+    shm_ipc_apply_warnings(${target_name})
     add_test(NAME ${name} COMMAND ${target_name})
 endfunction()
 
