@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 namespace shm_ipc {
+    
 std::size_t page_size() {
     long size = ::sysconf(_SC_PAGESIZE);
     if (size <= 0) {
