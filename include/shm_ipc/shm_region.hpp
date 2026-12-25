@@ -46,8 +46,31 @@ public:
     const std::byte* control_bytes() const noexcept {
         return base_;
     }
-};
 
+    std::byte* data_bytes() noexcept {
+        return (read_only_ || base_ == nullptr) ? nullptr : base_ + control_size_;
+    }
+
+    const std::byte* data_bytes() const noexcept {
+        return base_ == nullptr ? nullptr : base_ + control_size_;
+    }
+
+    std::size_t control_size() const noexcept {
+        return control_size_;
+    }
+
+    std::size_t data_capacity() const noexcept {
+        return data_capacity_;
+    }
+
+    bool is_read_only() const noexcept {
+        return read_only_;
+    }
+
+    const std::string& name() const noexcept {
+        return name_;
+    }
+};
 
 
 }
