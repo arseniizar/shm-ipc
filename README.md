@@ -11,7 +11,7 @@ Work-in-progress C++20 cross-process zero-copy IPC bus built over double-mapped 
 
 ## Roadmap
 
-- [ ] Milestone 1: RAII POSIX `ShmRegion` with double-mapped `mmap`, `O_RDONLY`/`PROT_READ` mode, and cross-process `fork()` wraparound tests
+- [x] Milestone 1: RAII POSIX `ShmRegion` with double-mapped `mmap`, `O_RDONLY`/`PROT_READ` mode, and cross-process `fork()` wraparound tests
 - [ ] Milestone 2: Shared-memory control block and zero-copy variable-length SPSC channel
 - [ ] Milestone 3: 1-to-N SPMC multicast fan-out, dead-consumer lease eviction, and `PROT_READ` terminal monitor
 - [ ] Milestone 4: Open-loop benchmark comparing `shm-ipc` against `AF_UNIX` sockets with HdrHistogram
