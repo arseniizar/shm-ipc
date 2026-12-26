@@ -41,3 +41,10 @@ Optimized Release build:
 cmake -S . -B build-rel -G Ninja -DCMAKE_BUILD_TYPE=Release -DSHM_IPC_ENABLE_ASAN=OFF -DSHM_IPC_ENABLE_TSAN=OFF
 cmake --build build-rel
 ```
+
+Linux ASan/UBSan and TSan verification via Docker:
+
+```bash
+docker build -t shm-ipc-linux -f docker/Dockerfile .
+docker run --rm --ipc=host --cap-add=SYS_PTRACE shm-ipc-linux
+```
