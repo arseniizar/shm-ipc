@@ -6,11 +6,7 @@
 
 namespace shm_ipc {
 
-enum class OpenMode {
-    CreateExclusive,
-    AttachReadWrite,
-    AttachReadOnly
-};
+enum class OpenMode { CreateExclusive, AttachReadWrite, AttachReadOnly };
 
 class ShmRegion {
 private:
@@ -26,12 +22,11 @@ private:
 
 public:
     ShmRegion() noexcept = default;
-    ShmRegion(std::string name, std::size_t data_capacity, 
-        OpenMode mode, bool unlink_on_destroy = false);
-    
+    ShmRegion(std::string name, std::size_t data_capacity, OpenMode mode, bool unlink_on_destroy = false);
+
     ShmRegion(const ShmRegion&) = delete;
-    ShmRegion operator=(const ShmRegion&) = delete;
-    
+    ShmRegion& operator=(const ShmRegion&) = delete;
+
     ShmRegion(ShmRegion&& other) noexcept;
     ShmRegion& operator=(ShmRegion&& other) noexcept;
 
@@ -72,7 +67,6 @@ public:
     }
 };
 
-
-}
+} // namespace shm_ipc
 
 #endif
