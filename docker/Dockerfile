@@ -3,6 +3,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang \
+    libclang-rt-18-dev \
     cmake \
     ninja-build \
     ca-certificates \
