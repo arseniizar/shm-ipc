@@ -10,7 +10,7 @@ namespace shm_ipc {
 
 inline constexpr std::uint64_t k_bus_magic = 0x53484D4950433031ULL;
 inline constexpr std::uint32_t k_bus_version = 1;
-#if defined(__APPLE__) && (__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__)
 inline constexpr std::size_t k_cache_line_size = 128;
 #else
 inline constexpr std::size_t k_cache_line_size = 64;

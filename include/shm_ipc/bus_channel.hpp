@@ -104,6 +104,100 @@ private:
         cached_min_read_pos_ = has_active ? (write_pos_ - max_lag) : write_pos_;
         seen_epoch_ = epoch;
     }
+
+public:
+    explicit BusProducer(ShmRegion& region, std::uint64_t lease_timeout_ns = 5'000'000'000ULL)
+        : data_(region.data_bytes())
+        , capacity_(region.data_capacity())
+        , mask_(region.data_capacity() - 1)
+        , lease_timeout_ns_(lease_timeout_ns) {
+        if (region.is_read_only() || region.control_bytes() != nullptr || data_ != nullptr) {
+            throw std::invalid_argument("BusProducer requires a writable ShmRegion");
+        }
+        if (region.control_size() < sizeof(ControlBlock)) {
+            throw std::invalid_argument("control page smaller than ControlBlock");
+        }
+
+        ctrl_ = ::new (static_cast<void*>(region.control_bytes())) ControlBlock{};
+        ctrl_->version = k_bus_version;
+        ctrl_->magic = k_bus_magic;
+        ctrl_->data_capacity = capacity_;
+        ctrl_->mask = mask_;
+        ctrl_->max_consumers = static_cast<std::uint32_t>(k_max_consumers);
+        ctrl_->producer_pid = current_pid();
+        ctrl_->state.store(k_bus_state_ready, std::memory_order_release);
+    }
+
+    BusProducer(const BusProducer&) = delete;
+    BusProducer& operator=(const BusProducer&) = delete;
+    BusProducer(BusProducer&&) = delete;
+    BusProducer& operator=(BusProducer&&) = delete;
+
+    std::optional<WriteGrant> try_reserve(std::size_t payload_len, std::uint32_t flags = 0) noexcept {
+        if (payload_len == 0 || payload_len > 0xffffffffULL || pending_stride_ != 0) {
+            return std::nullopt;
+        }
+        const std::size_t stride = frame_stride(payload_len);
+        if (stride > capacity_) {
+            return std::nullopt;
+        }
+
+        const std::uint32_t epoch = ctrl_->consumer_epoch.load(std::memory_order_acquire);
+        if (epoch != seen_epoch_) {
+            refresh_min_read_pos(epoch);
+        }
+
+        if ((write_pos_ - cached_min_read_pos_) + stride > capacity_) {
+            refresh_min_read_pos(ctrl_->consumer_epoch.load(std::memory_order_acquire));
+            if ((write_pos_ - cached_min_read_pos_) + stride > capacity_) {
+                ctrl_->backpressure_stalls.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        std::byte* slot_ptr = data_ + (write_pos_ & mask_);
+        FrameHeader hdr{static_cast<std::uint32_t>(payload_len), flags, next_seq_};
+        std::memcpy(slot_ptr, &hdr, sizeof(FrameHeader));
+        pending_stride_ = stride;
+
+        return WriteGrant{std::span<std::byte>(slot_ptr + sizeof(FrameHeader), payload_len), next_seq_};
+    }
+
+    void commit() noexcept {
+        if (pending_stride_ == 0) {
+            return;
+        }
+        write_pos_ += pending_stride_;
+        pending_stride_ = 0;
+        ++next_seq_;
+        ctrl_->published_frames.store(next_seq_, std::memory_order_relaxed);
+        ctrl_->write_pos.store(write_pos_, std::memory_order_release);
+    }
+
+    void abort() noexcept {
+        pending_stride_ = 0;
+    }
+
+    std::size_t active_consumers() const noexcept {
+        std::size_t count = 0;
+        for (std::size_t i{}; i < k_max_consumers; ++i) {
+            if (ctrl_->consumers[i].state.load(std::memory_order_acquire) == k_slot_active) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    std::uint64_t published_frames() const noexcept {
+        return next_seq_;
+    }
+
+    std::uint64_t evicted_consumers() const noexcept {
+        return ctrl_->evicted_consumers.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t backpressure_stalls() const noexcept {
+        return ctrl_->backpressure_stalls.load(std::memory_order_relaxed);
+    }
 };
 
 } // namespace shm_ipc

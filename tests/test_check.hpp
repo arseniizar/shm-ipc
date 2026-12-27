@@ -9,7 +9,7 @@ namespace shm_ipc_test {
 
 inline void check(bool condition, std::string_view expr, std::string_view file, int line) noexcept {
     if (!condition) {
-        std::cerr << "CHECK FAILED at " << file << ":" << line << expr << "\n";
+        std::cerr << "CHECK FAILED at " << file << ": " << line << expr << "\n";
         std::abort();
     }
 }
