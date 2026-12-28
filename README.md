@@ -2,6 +2,8 @@
 
 A C++20 cross-process shared-memory IPC bus built on POSIX `shm_open` and double-mapped `mmap` ring buffers. One producer writes variable-length frames straight into shared RAM with zero copies, and up to 8 independent consumer processes read the same stream concurrently while a read-only monitor inspects live lag and throughput.
 
+![Read-only monitor_tui tracking 5 live consumer processes and automatic SIGKILL eviction](docs/monitor_tui.gif)
+
 ## How It Works
 
 Each bus is backed by one physical POSIX shared-memory object sized to `1 OS page + N bytes` (where `N` is a power of 2 and a multiple of `page_size()`), mapped into a `1 OS page + 2 * N` virtual address range:
@@ -20,7 +22,7 @@ Each bus is backed by one physical POSIX shared-memory object sized to `1 OS pag
 - `include/shm_ipc/ring_layout.hpp`: `FrameHeader`, 8-byte alignment helpers, `ConsumerSlot`, `ControlBlock`, and compile-time `static_assert` layout/lock-free checks.
 - `include/shm_ipc/bus_channel.hpp`: `BusProducer`, `BusConsumer`, and `BusObserver`.
 - `tests/test_shm_region.cpp`, `tests/test_bus_channel.cpp`: wraparound, `PROT_READ` gating, 25,000-frame TSan stress test, 1-to-3 `fork()` multicast, and live `SIGKILL` eviction tests.
-- `tools/monitor_tui.cpp`: zero-dependency ANSI terminal monitor attaching via `OpenMode::AttachReadOnly`.
+- `tools/monitor_tui.cpp`, `tools/demo_bus.cpp`: zero-dependency ANSI terminal monitor attaching via `OpenMode::AttachReadOnly`, plus a 5-consumer multi-process live traffic and `SIGKILL` eviction demo.
 - `bench/hdr_histogram.hpp`, `bench/bench_ipc.cpp`, `bench/plot_latency.py`: L1-resident logarithmic histogram (`<1.6%` error), open-loop 64B benchmark comparing `shm-ipc` against `AF_UNIX` `SOCK_STREAM` sockets (with `--csv` export), and HdrHistogram percentile plotting script.
 
 ## Roadmap
@@ -80,13 +82,13 @@ Export percentiles to CSV and generate a log-tail latency curve PNG:
 python3 bench/plot_latency.py results.csv docs/latency_percentiles.png --subtitle "Linux x86-64 (pinned cores 2 and 3)"
 ```
 
-To watch the read-only monitor against live traffic, start a paced run in Terminal 1:
+To watch the read-only monitor against live multi-consumer traffic (5 consumer processes plus automatic `SIGKILL` eviction at 10 seconds), start `demo_bus` in Terminal 1:
 
 ```bash
-./build-rel/bench_ipc 2000000 200000 0 1 /shm_demo
+./build-rel/demo_bus /shm_demo 45 200000
 ```
 
-Then attach `monitor_tui` in Terminal 2 using the ring capacity printed by `bench_ipc` (`1048576` on 16 KiB macOS pages, `262144` on 4 KiB Linux pages):
+Then attach `monitor_tui` in Terminal 2 using the ring capacity printed by `demo_bus` (`1048576` on 16 KiB macOS pages, `262144` on 4 KiB Linux pages):
 
 ```bash
 ./build-rel/monitor_tui /shm_demo 1048576 50
