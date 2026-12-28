@@ -69,3 +69,8 @@ endfunction()
 
 shm_ipc_add_test(shm_region)
 shm_ipc_add_test(bus_channel)
+
+add_executable(monitor_tui tools/monitor_tui.cpp)
+target_link_libraries(monitor_tui PRIVATE shm_ipc)
+shm_ipc_apply_warnings(monitor_tui)
+
