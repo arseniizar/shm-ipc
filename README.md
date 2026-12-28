@@ -99,17 +99,43 @@ Terminal 2 (`1048576` on 16 KiB macOS pages, `262144` on 4 KiB Linux pages):
 
 ## Benchmarks
 
+### Automated Bare-Metal Linux Capture (Ubuntu, Debian, Arch, Fedora)
+
+Install dependencies on native x86-64 Linux (not WSL2 or a VM):
+
+Ubuntu / Debian:
+
+```bash
+sudo apt-get update && sudo apt-get install -y clang cmake ninja-build git strace linux-tools-common "linux-tools-$(uname -r)"
+```
+
+Arch Linux:
+
+```bash
+sudo pacman -S --needed clang cmake ninja git strace perf
+```
+
+Fedora:
+
+```bash
+sudo dnf install -y clang cmake ninja-build git strace perf
+```
+
+Clone and run the full capture script (auto-selects 2 separate physical cores on the same socket, builds all 3 Release ablation variants, runs `ctest`, open-loop + peak benchmarks, 4-way ablation, `perf stat`, and `strace -c`, and packs everything into `milestone5_out.tar.gz`):
+
+```bash
+git clone https://github.com/arseniizar/shm-ipc.git
+cd shm-ipc
+sudo ./bench/run_milestone5.sh
+```
+
+### Manual Benchmark and Plotting
+
 Run the open-loop 64B comparison (`messages`, `target_rate`, `prod_core`, `cons_core`) and plot the percentile curve:
 
 ```bash
 ./build-rel/bench_ipc 1000000 500000 2 3 --csv results.csv
 python3 bench/plot_latency.py results.csv docs/latency_percentiles.png
-```
-
-On bare-metal x86-64 Linux, run the full automated capture (open-loop, peak throughput, 4-way ablation, `perf stat`, and `strace -c`):
-
-```bash
-sudo ./bench/run_milestone5.sh
 ```
 
 Bare-metal Linux x86-64 latency, ablation, and `perf stat` results will be published here once collected (unpinned macOS development runs are omitted).
