@@ -313,10 +313,12 @@ public:
         read_byte_offset_ = start_offset;
         last_producer_offset_ = start_offset;
 
+        // Fill slot metadata while state is still `Claiming` (invisible to producer eviction).
         slot_->pid.store(current_pid(), std::memory_order_relaxed);
         slot_->consumed_frames.store(0, std::memory_order_relaxed);
         slot_->heartbeat_ns.store(monotonic_time_ns(), std::memory_order_relaxed);
         slot_->read_offset.store(start_offset, std::memory_order_relaxed);
+        // Release publishes all 4 fields above before producer can observe `SlotState::Active`.
         slot_->state.store(SlotState::Active, std::memory_order_release);
         control_block_->consumer_epoch.fetch_add(1, std::memory_order_release);
     }
@@ -358,6 +360,7 @@ public:
         }
 
         if (read_byte_offset_ == last_producer_offset_) {
+            // Acquire pairs with producer's release store in `commit()` so frame bytes are visible.
             last_producer_offset_ = control_block_->write_offset.load(std::memory_order_acquire);
             if (read_byte_offset_ == last_producer_offset_) {
                 update_heartbeat();
@@ -384,6 +387,7 @@ public:
         peeked_frame_bytes_ = 0;
         ++consumed_count_;
         slot_->consumed_frames.store(consumed_count_, std::memory_order_relaxed);
+        // Release ensures all payload reads finished before producer may overwrite these ring bytes.
         slot_->read_offset.store(read_byte_offset_, std::memory_order_release);
         if (++ops_since_heartbeat_ >= 1024) {
             update_heartbeat();
@@ -405,39 +409,61 @@ public:
     /// memory.
     void flush() noexcept {
         slot_->consumed_frames.store(consumed_count_, std::memory_order_relaxed);
+        // Release ensures all payload reads finished before producer may overwrite these ring bytes.
         slot_->read_offset.store(read_byte_offset_, std::memory_order_release);
         update_heartbeat();
     }
 };
 
+/// @brief Point-in-time read-only snapshot of one `ConsumerSlot` collected by `BusObserver`.
 struct ConsumerSnapshot {
+    /// @brief Slot index in `ControlBlock::consumers[0..7]`.
     std::size_t slot_index;
+    /// @brief Observed slot lifecycle state (`Free`, `Claiming`, or `Active`).
     SlotState state;
+    /// @brief OS PID stored in the slot (0 when free).
     ProcessId pid;
+    /// @brief Observed consumer byte cursor.
     ByteOffset read_offset;
+    /// @brief Unread bytes behind the producer (`write_offset - read_offset`, clamped to ring capacity).
     ByteOffset lag_bytes;
+    /// @brief Total frames finished by this consumer.
     FrameSeq consumed_frames;
+    /// @brief Elapsed nanoseconds since the consumer's last heartbeat update.
     TimestampNs heartbeat_age_ns;
 };
 
+/// @brief Point-in-time read-only telemetry snapshot of the entire bus and all consumer slots.
 struct BusSnapshot {
+    /// @brief OS PID of the producer that initialized the control block.
     ProcessId producer_pid;
+    /// @brief Physical ring byte capacity `N`.
     ByteOffset ring_capacity_bytes;
+    /// @brief Observed producer byte cursor.
     ByteOffset write_offset;
+    /// @brief Total frames committed by the producer.
     FrameSeq published_frames;
+    /// @brief Total `try_reserve()` backpressure stalls.
     std::uint64_t backpressure_stalls;
+    /// @brief Total consumers evicted for dead PID or expired heartbeat lease.
     std::uint64_t evicted_consumers;
+    /// @brief Per-slot telemetry for all `k_max_consumers` slots.
     ConsumerSnapshot consumers[k_max_consumers];
 };
 
+/// @brief Passive read-only telemetry reader safe for `OpenMode::AttachReadOnly` (`PROT_READ`) mappings.
+/// Never writes to shared memory and never blocks or synchronizes with the producer hot path.
 class BusObserver {
 private:
+    /// @brief Read-only pointer to `ControlBlock` at offset 0 of the shared control page.
     const ControlBlock* control_block_{nullptr};
 
 public:
+    /// @brief Waits for `BusState::Ready` and validates header layout without writing to `region`.
     explicit BusObserver(const ShmRegion& region, TimestampNs init_timeout_ns = 2'000'000'000ULL)
         : control_block_(detail::wait_and_validate_header(region, init_timeout_ns)) {}
 
+    /// @brief Captures a non-blocking snapshot of producer counters and all consumer slots.
     BusSnapshot snapshot() const noexcept {
         BusSnapshot out{};
         const TimestampNs now_ns = monotonic_time_ns();
@@ -447,6 +473,8 @@ public:
         out.backpressure_stalls = control_block_->backpressure_stalls.load(std::memory_order_relaxed);
         out.evicted_consumers = control_block_->evicted_consumers.load(std::memory_order_relaxed);
 
+        // Load every consumer's `read_offset` BEFORE loading `write_offset` so `write_offset >= read_offset`
+        // holds and unsigned subtraction cannot underflow.
         ByteOffset read_offsets[k_max_consumers]{};
         for (std::size_t i{}; i < k_max_consumers; ++i) {
             const ConsumerSlot& slot = control_block_->consumers[i];
