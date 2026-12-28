@@ -19,6 +19,13 @@ inline constexpr ByteCount k_cache_line_size = 128;
 /// @brief Hardware cache-line size in bytes (128B on Apple Silicon, 64B on x86-64).
 inline constexpr ByteCount k_cache_line_size = 64;
 #endif
+#if defined(SHM_IPC_DISABLE_CACHE_ALIGN)
+/// @brief Ablation override: disables cache-line padding to measure false sharing.
+inline constexpr ByteCount k_slot_align = alignof(std::uint64_t);
+#else
+/// @brief Active alignment for `ConsumerSlot` and `ControlBlock` hot lines.
+inline constexpr ByteCount k_slot_align = k_cache_line_size;
+#endif
 /// @brief Every frame in the data ring starts on an 8-byte boundary for aligned `FrameHeader` reads.
 inline constexpr ByteCount k_frame_align = 8;
 /// @brief Fixed number of concurrent consumer slots stored inline inside `ControlBlock`.
@@ -49,7 +56,7 @@ constexpr ByteCount aligned_frame_bytes(ByteCount payload_len) noexcept {
 }
 
 /// @brief Per-consumer progress and liveness state, padded to 1 full cache line to prevent false sharing.
-struct alignas(k_cache_line_size) ConsumerSlot {
+struct alignas(k_slot_align) ConsumerSlot {
     /// @brief Next byte offset this consumer has not yet finished reading.
     std::atomic<ByteOffset> read_offset{0};
     /// @brief Total frames finished by this consumer (telemetry counter).
@@ -66,7 +73,7 @@ struct alignas(k_cache_line_size) ConsumerSlot {
 /// Cache Line 0: immutable header and `consumer_epoch`.
 /// Cache Line 1: producer-owned hot counters (`write_offset`).
 /// Cache Lines 2..9: one isolated `ConsumerSlot` per consumer.
-struct alignas(k_cache_line_size) ControlBlock {
+struct alignas(k_slot_align) ControlBlock {
     /// @brief Startup handshake flag (`Ready` published with release once header fields are initialized).
     std::atomic<BusState> state{BusState::Initializing};
     /// @brief Protocol version checked against `k_bus_version`.
@@ -85,7 +92,7 @@ struct alignas(k_cache_line_size) ControlBlock {
     std::atomic<ConsumerEpoch> consumer_epoch{0};
 
     /// @brief Total published bytes (monotonically increasing; release-stored by producer in `commit()`).
-    alignas(k_cache_line_size) std::atomic<ByteOffset> write_offset{0};
+    alignas(k_slot_align) std::atomic<ByteOffset> write_offset{0};
     /// @brief Total committed frames (relaxed telemetry counter).
     std::atomic<FrameSeq> published_frames{0};
     /// @brief Number of `try_reserve()` calls rejected because the slowest consumer filled the ring.
@@ -102,10 +109,12 @@ static_assert(std::atomic<ConsumerEpoch>::is_always_lock_free);
 static_assert(std::atomic<ProcessId>::is_always_lock_free);
 static_assert(std::atomic<BusState>::is_always_lock_free);
 static_assert(std::atomic<SlotState>::is_always_lock_free);
+#if !defined(SHM_IPC_DISABLE_CACHE_ALIGN)
 static_assert(sizeof(ConsumerSlot) == k_cache_line_size);
 static_assert(alignof(ControlBlock) == k_cache_line_size);
-static_assert(sizeof(ControlBlock) <= 4096);
 static_assert(sizeof(ControlBlock) == (2 + k_max_consumers) * k_cache_line_size);
+#endif
+static_assert(sizeof(ControlBlock) <= 4096);
 
 } // namespace shm_ipc
 

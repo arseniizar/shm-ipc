@@ -269,6 +269,7 @@ int main(int argc, char** argv) {
     try {
         std::vector<std::string> positional;
         std::string csv_path;
+        std::string mode = "both";
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--csv") {
@@ -276,6 +277,14 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("--csv requires an output file path");
                 }
                 csv_path = argv[++i];
+            } else if (arg == "--only") {
+                if (i + 1 >= argc) {
+                    throw std::invalid_argument("--only requires 'shm', 'unix', or 'both'");
+                }
+                mode = argv[++i];
+                if (mode != "shm" && mode != "unix" && mode != "both") {
+                    throw std::invalid_argument("--only must be 'shm', 'unix', or 'both'");
+                }
             } else {
                 positional.emplace_back(arg);
             }
@@ -300,9 +309,13 @@ int main(int argc, char** argv) {
         const shm_ipc::TimestampNs interval_ns = target_rate > 0 ? (1'000'000'000ULL / target_rate) : 0;
 
         std::cout << "Running open-loop 64B benchmark: messages=" << messages << ", warmup=" << warmup
-                  << ", target_rate=" << target_rate << " msg/s\n";
-        run_unix_socket_bench(messages, warmup, interval_ns, prod_core, cons_core, csv_path);
-        run_shm_bench(messages, warmup, interval_ns, prod_core, cons_core, shm_name, csv_path);
+                  << ", target_rate=" << target_rate << " msg/s, mode=" << mode << "\n";
+        if (mode == "both" || mode == "unix") {
+            run_unix_socket_bench(messages, warmup, interval_ns, prod_core, cons_core, csv_path);
+        }
+        if (mode == "both" || mode == "shm") {
+            run_shm_bench(messages, warmup, interval_ns, prod_core, cons_core, shm_name, csv_path);
+        }
         if (!csv_path.empty()) {
             std::cout << "Wrote CSV percentiles to " << csv_path << "\n";
         }

@@ -182,9 +182,13 @@ public:
         }
 
         const ConsumerEpoch epoch = control_block_->consumer_epoch.load(std::memory_order_acquire);
+#if defined(SHM_IPC_DISABLE_SHADOW_CACHE)
+        refresh_slowest_consumer(epoch);
+#else
         if (epoch != last_consumer_epoch_) {
             refresh_slowest_consumer(epoch);
         }
+#endif
 
         if ((write_byte_offset_ - slowest_consumer_offset_) + frame_bytes > ring_capacity_bytes_) {
             refresh_slowest_consumer(control_block_->consumer_epoch.load(std::memory_order_acquire));
@@ -359,6 +363,13 @@ public:
             return std::nullopt;
         }
 
+#if defined(SHM_IPC_DISABLE_SHADOW_CACHE)
+        last_producer_offset_ = control_block_->write_offset.load(std::memory_order_acquire);
+        if (read_byte_offset_ == last_producer_offset_) {
+            update_heartbeat();
+            return std::nullopt;
+        }
+#else
         if (read_byte_offset_ == last_producer_offset_) {
             // Acquire pairs with producer's release store in `commit()` so frame bytes are visible.
             last_producer_offset_ = control_block_->write_offset.load(std::memory_order_acquire);
@@ -367,6 +378,7 @@ public:
                 return std::nullopt;
             }
         }
+#endif
 
         const std::byte* frame_ptr = ring_buffer_ + (read_byte_offset_ & ring_index_mask_);
         FrameHeader frame_header{};

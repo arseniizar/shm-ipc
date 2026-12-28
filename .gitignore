@@ -6,3 +6,6 @@ build-*/
 compile_commands.json
 *.o
 *.dSYM/
+milestone5_out/
+milestone5_out.tar.gz
+
