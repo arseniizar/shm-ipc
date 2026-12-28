@@ -120,6 +120,14 @@ Paced open-loop (`1,000,000` x 64B @ `500,000 msg/s`) and unpaced peak throughpu
 | `shm-ipc` (mmap ring) | `73 ns` | `117 ns` | `140 ns` | `166 ns` | `1.06 us` | `28.9 us` | `41.45 M msg/s` |
 | **Speedup** | **14.8x** | **19.4x** | **22.2x** | **21.2x** | **326x** | **21.5x** | **35.7x** |
 
+Independent verification on bare-metal Intel x86-64 (`Intel Core i7-8700`, 6C/12T, 12 MiB L3, Fedora 45, `Linux 7.3.9`, `clang++ 23.1.6 -O3`, `powersave` governor, pinned cores 2 and 3, `138` vs `220,088` syscalls):
+
+| Transport | min | p50 | p99 | p99.9 | Peak Rate |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `AF_UNIX SOCK_STREAM` | `1,228 ns` | `2,784 ns` | `85.0 us` | `103.4 us` | `1.02 M msg/s` |
+| `shm-ipc` (mmap ring) | `83 ns` | `166 ns` | `226 ns` | `9.98 us` | `49.56 M msg/s` |
+| **Speedup** | **14.8x** | **16.8x** | **376x** | **10.4x** | **48.7x** |
+
 ### 4-Way Ablation and Hardware Counters
 
 Paced (`500,000` x 64B @ `500,000 msg/s`), unpaced peak (`2,000,000` msgs `shm-ipc`, `500,000` `AF_UNIX`), and `perf stat` (`500k @ 500k msg/s`):
