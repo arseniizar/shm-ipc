@@ -83,7 +83,14 @@ docker build -t shm-ipc-linux -f docker/Dockerfile .
 docker run --rm --ipc=host --cap-add=SYS_PTRACE shm-ipc-linux
 ```
 
-## Live Multi-Consumer Demo
+## Live Multi-Consumer Demo and Examples
+
+Minimal 2-process example (`examples/minimal_spsc.cpp`) and 3-process market-data feed -> flat L2 order book + audit subscriber fan-out (`examples/order_book_feed.cpp`):
+
+```bash
+./build-rel/example_minimal_spsc
+./build-rel/example_order_book_feed
+```
 
 Terminal 1 (5 consumers across slots 0..4, with live `SIGKILL` eviction at 10s):
 

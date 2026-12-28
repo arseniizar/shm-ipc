@@ -82,4 +82,13 @@ add_executable(bench_ipc bench/bench_ipc.cpp)
 target_link_libraries(bench_ipc PRIVATE shm_ipc)
 shm_ipc_apply_warnings(bench_ipc)
 
+add_executable(example_minimal_spsc examples/minimal_spsc.cpp)
+target_link_libraries(example_minimal_spsc PRIVATE shm_ipc)
+shm_ipc_apply_warnings(example_minimal_spsc)
+
+add_executable(example_order_book_feed examples/order_book_feed.cpp)
+target_link_libraries(example_order_book_feed PRIVATE shm_ipc)
+shm_ipc_apply_warnings(example_order_book_feed)
+
+
 
