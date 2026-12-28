@@ -21,7 +21,7 @@ Each bus is backed by one physical POSIX shared-memory object sized to `1 OS pag
 - `include/shm_ipc/bus_channel.hpp`: `BusProducer`, `BusConsumer`, and `BusObserver`.
 - `tests/test_shm_region.cpp`, `tests/test_bus_channel.cpp`: wraparound, `PROT_READ` gating, 25,000-frame TSan stress test, 1-to-3 `fork()` multicast, and live `SIGKILL` eviction tests.
 - `tools/monitor_tui.cpp`: zero-dependency ANSI terminal monitor attaching via `OpenMode::AttachReadOnly`.
-- `bench/hdr_histogram.hpp`, `bench/bench_ipc.cpp`: L1-resident logarithmic histogram (`<1.6%` error) and open-loop 64B benchmark comparing `shm-ipc` against `AF_UNIX` `SOCK_STREAM` sockets.
+- `bench/hdr_histogram.hpp`, `bench/bench_ipc.cpp`, `bench/plot_latency.py`: L1-resident logarithmic histogram (`<1.6%` error), open-loop 64B benchmark comparing `shm-ipc` against `AF_UNIX` `SOCK_STREAM` sockets (with `--csv` export), and HdrHistogram percentile plotting script.
 
 ## Roadmap
 
@@ -71,6 +71,13 @@ Run the open-loop 64B comparison (`messages`, `target_rate_msg_per_sec`, `prod_c
 ```bash
 ./build-rel/bench_ipc 100000 100000 0 1
 ./build-rel/bench_ipc 1000000 0 0 1
+```
+
+Export percentiles to CSV and generate a log-tail latency curve PNG:
+
+```bash
+./build-rel/bench_ipc 1000000 500000 2 3 --csv results.csv
+python3 bench/plot_latency.py results.csv docs/latency_percentiles.png --subtitle "Linux x86-64 (pinned cores 2 and 3)"
 ```
 
 To watch the read-only monitor against live traffic, start a paced run in Terminal 1:

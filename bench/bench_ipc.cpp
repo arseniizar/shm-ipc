@@ -5,16 +5,20 @@
 #include "shm_ipc/types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -72,9 +76,37 @@ void print_summary(const char* label, const shm_ipc::HdrHistogram& hist, long do
               << " | pinned=" << (pinned ? "yes" : "no") << "\n";
 }
 
+/// @brief Appends percentile curve rows for `transport` to `csv_path` if non-empty.
+void append_csv_rows(const std::string& csv_path, const char* transport, const shm_ipc::HdrHistogram& hist,
+                     long double elapsed_sec, bool pinned) {
+    if (csv_path.empty()) {
+        return;
+    }
+    std::ofstream out(csv_path, std::ios::app);
+    if (!out) {
+        throw std::runtime_error("failed to open CSV output: " + csv_path);
+    }
+    constexpr std::array<long double, 14> k_percentiles = {
+        0.0L, 10.0L, 25.0L, 50.0L, 75.0L, 90.0L, 95.0L, 98.0L, 99.0L, 99.5L, 99.9L, 99.95L, 99.99L, 100.0L,
+    };
+    const long double throughput = static_cast<long double>(hist.total_count()) / elapsed_sec;
+    for (long double p : k_percentiles) {
+        std::uint64_t val = 0;
+        if (p <= 0.0L) {
+            val = hist.min_value();
+        } else if (p >= 100.0L) {
+            val = hist.max_value();
+        } else {
+            val = hist.percentile(p);
+        }
+        out << transport << "," << std::fixed << std::setprecision(2) << p << "," << val << ","
+            << std::setprecision(0) << throughput << "," << (pinned ? "yes" : "no") << "\n";
+    }
+}
+
 /// @brief Benchmarks cross-process `shm-ipc` messaging across a `fork()` boundary with open-loop pacing.
 void run_shm_bench(shm_ipc::FrameSeq messages, shm_ipc::FrameSeq warmup, shm_ipc::TimestampNs interval_ns,
-                   int prod_core, int cons_core, const std::string& shm_name) {
+                   int prod_core, int cons_core, const std::string& shm_name, const std::string& csv_path) {
     const shm_ipc::ByteCount capacity = shm_ipc::page_size() * 64;
     shm_ipc::ShmRegion::unlink(shm_name);
 
@@ -119,6 +151,7 @@ void run_shm_bench(shm_ipc::FrameSeq messages, shm_ipc::FrameSeq warmup, shm_ipc
         const long double sec =
             static_cast<long double>(measure_t1 > measure_t0 ? (measure_t1 - measure_t0) : 1) / 1e9L;
         print_summary("shm-ipc (open-loop)", hist, sec, cons_pinned);
+        append_csv_rows(csv_path, "shm_ipc", hist, sec, cons_pinned);
         ::_exit(0);
     }
 
@@ -159,7 +192,8 @@ void run_shm_bench(shm_ipc::FrameSeq messages, shm_ipc::FrameSeq warmup, shm_ipc
 
 /// @brief Benchmarks baseline cross-process `AF_UNIX` `SOCK_STREAM` messaging using the exact same schedule.
 void run_unix_socket_bench(shm_ipc::FrameSeq messages, shm_ipc::FrameSeq warmup,
-                           shm_ipc::TimestampNs interval_ns, int prod_core, int cons_core) {
+                           shm_ipc::TimestampNs interval_ns, int prod_core, int cons_core,
+                           const std::string& csv_path) {
     int fds[2]{-1, -1};
     if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
         throw std::runtime_error("socketpair failed");
@@ -195,6 +229,7 @@ void run_unix_socket_bench(shm_ipc::FrameSeq messages, shm_ipc::FrameSeq warmup,
         const long double sec =
             static_cast<long double>(measure_t1 > measure_t0 ? (measure_t1 - measure_t0) : 1) / 1e9L;
         print_summary("AF_UNIX (open-loop)", hist, sec, cons_pinned);
+        append_csv_rows(csv_path, "af_unix", hist, sec, cons_pinned);
         ::close(fds[1]);
         ::_exit(0);
     }
@@ -232,20 +267,45 @@ void run_unix_socket_bench(shm_ipc::FrameSeq messages, shm_ipc::FrameSeq warmup,
 
 int main(int argc, char** argv) {
     try {
-        const shm_ipc::FrameSeq messages = argc > 1 ? std::stoull(argv[1]) : 100'000ULL;
-        const std::uint64_t target_rate = argc > 2 ? std::stoull(argv[2]) : 100'000ULL;
-        const int prod_core = argc > 3 ? std::stoi(argv[3]) : 0;
-        const int cons_core = argc > 4 ? std::stoi(argv[4]) : 1;
+        std::vector<std::string> positional;
+        std::string csv_path;
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            if (arg == "--csv") {
+                if (i + 1 >= argc) {
+                    throw std::invalid_argument("--csv requires an output file path");
+                }
+                csv_path = argv[++i];
+            } else {
+                positional.emplace_back(arg);
+            }
+        }
+
+        const shm_ipc::FrameSeq messages = positional.size() > 0 ? std::stoull(positional[0]) : 100'000ULL;
+        const std::uint64_t target_rate = positional.size() > 1 ? std::stoull(positional[1]) : 100'000ULL;
+        const int prod_core = positional.size() > 2 ? std::stoi(positional[2]) : 0;
+        const int cons_core = positional.size() > 3 ? std::stoi(positional[3]) : 1;
         const std::string shm_name =
-            argc > 5 ? std::string(argv[5]) : ("/shm_b_" + std::to_string(::getpid()));
+            positional.size() > 4 ? positional[4] : ("/shm_b_" + std::to_string(::getpid()));
+
+        if (!csv_path.empty()) {
+            std::ofstream header_out(csv_path, std::ios::trunc);
+            if (!header_out) {
+                throw std::runtime_error("failed to create CSV output: " + csv_path);
+            }
+            header_out << "transport,percentile,latency_ns,throughput_msg_s,pinned\n";
+        }
 
         const shm_ipc::FrameSeq warmup = std::min<shm_ipc::FrameSeq>(messages / 10, 10'000ULL);
         const shm_ipc::TimestampNs interval_ns = target_rate > 0 ? (1'000'000'000ULL / target_rate) : 0;
 
         std::cout << "Running open-loop 64B benchmark: messages=" << messages << ", warmup=" << warmup
                   << ", target_rate=" << target_rate << " msg/s\n";
-        run_unix_socket_bench(messages, warmup, interval_ns, prod_core, cons_core);
-        run_shm_bench(messages, warmup, interval_ns, prod_core, cons_core, shm_name);
+        run_unix_socket_bench(messages, warmup, interval_ns, prod_core, cons_core, csv_path);
+        run_shm_bench(messages, warmup, interval_ns, prod_core, cons_core, shm_name, csv_path);
+        if (!csv_path.empty()) {
+            std::cout << "Wrote CSV percentiles to " << csv_path << "\n";
+        }
     } catch (const std::exception& ex) {
         std::cerr << "bench_ipc error: " << ex.what() << "\n";
         return 1;
