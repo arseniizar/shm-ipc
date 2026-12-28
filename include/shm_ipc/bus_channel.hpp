@@ -313,10 +313,10 @@ public:
         read_byte_offset_ = start_offset;
         last_producer_offset_ = start_offset;
 
-        slot_->pid.store(current_pid(), std::memory_order_release);
+        slot_->pid.store(current_pid(), std::memory_order_relaxed);
         slot_->consumed_frames.store(0, std::memory_order_relaxed);
         slot_->heartbeat_ns.store(monotonic_time_ns(), std::memory_order_relaxed);
-        slot_->read_offset.store(start_offset, std::memory_order_release);
+        slot_->read_offset.store(start_offset, std::memory_order_relaxed);
         slot_->state.store(SlotState::Active, std::memory_order_release);
         control_block_->consumer_epoch.fetch_add(1, std::memory_order_release);
     }
@@ -333,23 +333,23 @@ public:
             slot_->pid.store(0, std::memory_order_relaxed);
             control_block_->consumer_epoch.fetch_add(1, std::memory_order_release);
         }
-    };
+    }
 
     /// @brief Disables destructor cleanup so tests can simulate a crashed consumer without killing the
     /// process.
     void detach_without_cleanup_for_test() noexcept {
         detach_on_destroy_ = false;
-    };
+    }
 
     /// @brief Returns true if this consumer's slot is still in `SlotState::Active` (not evicted).
     bool is_active() const noexcept {
         return slot_->state.load(std::memory_order_acquire) == SlotState::Active;
-    };
+    }
 
     /// @brief Returns the claimed slot index (`0..k_max_consumers - 1`).
     std::size_t slot_index() const noexcept {
         return slot_index_;
-    };
+    }
 
     /// @brief Returns a zero-copy `ReadView` of the next unread frame, or `std::nullopt` if empty/peeked.
     std::optional<ReadView> try_peek() noexcept {
@@ -372,7 +372,7 @@ public:
 
         return ReadView{std::span<const std::byte>(frame_ptr + sizeof(FrameHeader), frame_header.payload_len),
                         frame_header.seq, frame_header.flags};
-    };
+    }
 
     /// @brief Advances `read_byte_offset_`, publishes it with release ordering, and refreshes heartbeat
     /// periodically.
@@ -388,7 +388,7 @@ public:
         if (++ops_since_heartbeat_ >= 1024) {
             update_heartbeat();
         }
-    };
+    }
 
     /// @brief Advances local `read_byte_offset_` only (call `flush()` after a batch to publish to shared
     /// memory).
@@ -399,7 +399,7 @@ public:
         read_byte_offset_ += peeked_frame_bytes_;
         peeked_frame_bytes_ = 0;
         ++consumed_count_;
-    };
+    }
 
     /// @brief Publishes deferred `consumed_count_`, `read_byte_offset_` (release), and heartbeat to shared
     /// memory.
@@ -407,7 +407,71 @@ public:
         slot_->consumed_frames.store(consumed_count_, std::memory_order_relaxed);
         slot_->read_offset.store(read_byte_offset_, std::memory_order_release);
         update_heartbeat();
-    };
+    }
+};
+
+struct ConsumerSnapshot {
+    std::size_t slot_index;
+    SlotState state;
+    ProcessId pid;
+    ByteOffset read_offset;
+    ByteOffset lag_bytes;
+    FrameSeq consumed_frames;
+    TimestampNs heartbeat_age_ns;
+};
+
+struct BusSnapshot {
+    ProcessId producer_pid;
+    ByteOffset ring_capacity_bytes;
+    ByteOffset write_offset;
+    FrameSeq published_frames;
+    std::uint64_t backpressure_stalls;
+    std::uint64_t evicted_consumers;
+    ConsumerSnapshot consumers[k_max_consumers];
+};
+
+class BusObserver {
+private:
+    const ControlBlock* control_block_{nullptr};
+
+public:
+    explicit BusObserver(const ShmRegion& region, TimestampNs init_timeout_ns = 2'000'000'000ULL)
+        : control_block_(detail::wait_and_validate_header(region, init_timeout_ns)) {}
+
+    BusSnapshot snapshot() const noexcept {
+        BusSnapshot out{};
+        const TimestampNs now_ns = monotonic_time_ns();
+        out.producer_pid = control_block_->producer_pid;
+        out.ring_capacity_bytes = control_block_->ring_capacity_bytes;
+        out.published_frames = control_block_->published_frames.load(std::memory_order_relaxed);
+        out.backpressure_stalls = control_block_->backpressure_stalls.load(std::memory_order_relaxed);
+        out.evicted_consumers = control_block_->evicted_consumers.load(std::memory_order_relaxed);
+
+        ByteOffset read_offsets[k_max_consumers]{};
+        for (std::size_t i{}; i < k_max_consumers; ++i) {
+            const ConsumerSlot& slot = control_block_->consumers[i];
+            ConsumerSnapshot& out_slot = out.consumers[i];
+            out_slot.slot_index = i;
+            out_slot.state = slot.state.load(std::memory_order_acquire);
+            out_slot.pid = slot.pid.load(std::memory_order_relaxed);
+            read_offsets[i] = slot.read_offset.load(std::memory_order_acquire);
+            out_slot.read_offset = read_offsets[i];
+            out_slot.consumed_frames = slot.consumed_frames.load(std::memory_order_relaxed);
+            const TimestampNs heartbeat_ns = slot.heartbeat_ns.load(std::memory_order_relaxed);
+            out_slot.heartbeat_age_ns =
+                (heartbeat_ns > 0 && now_ns > heartbeat_ns) ? (now_ns - heartbeat_ns) : 0;
+        }
+
+        const ByteOffset write_offset = control_block_->write_offset.load(std::memory_order_acquire);
+        out.write_offset = write_offset;
+        for (std::size_t i{}; i < k_max_consumers; ++i) {
+            if (ConsumerSnapshot& out_slot = out.consumers[i]; out_slot.state == SlotState::Active) {
+                const ByteOffset diff = write_offset - read_offsets[i];
+                out_slot.lag_bytes = diff > out.ring_capacity_bytes ? out.ring_capacity_bytes : diff;
+            }
+        }
+        return out;
+    }
 };
 
 } // namespace shm_ipc
