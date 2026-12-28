@@ -74,6 +74,10 @@ add_executable(monitor_tui tools/monitor_tui.cpp)
 target_link_libraries(monitor_tui PRIVATE shm_ipc)
 shm_ipc_apply_warnings(monitor_tui)
 
+add_executable(demo_bus tools/demo_bus.cpp)
+target_link_libraries(demo_bus PRIVATE shm_ipc)
+shm_ipc_apply_warnings(demo_bus)
+
 add_executable(bench_ipc bench/bench_ipc.cpp)
 target_link_libraries(bench_ipc PRIVATE shm_ipc)
 shm_ipc_apply_warnings(bench_ipc)

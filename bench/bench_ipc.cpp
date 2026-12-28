@@ -124,30 +124,33 @@ void run_shm_bench(shm_ipc::FrameSeq messages, shm_ipc::FrameSeq warmup, shm_ipc
     }
     if (child == 0) {
         const bool cons_pinned = shm_ipc::pin_current_thread_to_core(cons_core);
-        shm_ipc::ShmRegion cons_reg(shm_name, capacity, shm_ipc::OpenMode::AttachReadWrite);
-        shm_ipc::BusConsumer consumer(cons_reg);
         shm_ipc::HdrHistogram hist;
-
         shm_ipc::TimestampNs measure_t0 = 0;
-        for (shm_ipc::FrameSeq i = 0; i < total_frames; ++i) {
-            std::optional<shm_ipc::ReadView> view;
-            while (!(view = consumer.try_peek()).has_value()) {
-                shm_ipc::cpu_pause();
-            }
-            BenchPayload msg{};
-            std::memcpy(&msg, view->payload.data(), sizeof(msg));
-            const shm_ipc::TimestampNs now_ns = shm_ipc::monotonic_time_ns();
-            consumer.consume();
+        shm_ipc::TimestampNs measure_t1 = 0;
+        {
+            shm_ipc::ShmRegion cons_reg(shm_name, capacity, shm_ipc::OpenMode::AttachReadWrite);
+            shm_ipc::BusConsumer consumer(cons_reg);
 
-            // Skip warmup samples so first-touch OS page faults do not distort steady-state tail latency.
-            if (i == warmup) {
-                measure_t0 = now_ns;
+            for (shm_ipc::FrameSeq i = 0; i < total_frames; ++i) {
+                std::optional<shm_ipc::ReadView> view;
+                while (!(view = consumer.try_peek()).has_value()) {
+                    shm_ipc::cpu_pause();
+                }
+                BenchPayload msg{};
+                std::memcpy(&msg, view->payload.data(), sizeof(msg));
+                const shm_ipc::TimestampNs now_ns = shm_ipc::monotonic_time_ns();
+                consumer.consume();
+
+                // Skip warmup samples so first-touch OS page faults do not distort steady-state tail latency.
+                if (i == warmup) {
+                    measure_t0 = now_ns;
+                }
+                if (i >= warmup && now_ns >= msg.scheduled_ns) {
+                    hist.record(now_ns - msg.scheduled_ns);
+                }
             }
-            if (i >= warmup && now_ns >= msg.scheduled_ns) {
-                hist.record(now_ns - msg.scheduled_ns);
-            }
+            measure_t1 = shm_ipc::monotonic_time_ns();
         }
-        const shm_ipc::TimestampNs measure_t1 = shm_ipc::monotonic_time_ns();
         const long double sec =
             static_cast<long double>(measure_t1 > measure_t0 ? (measure_t1 - measure_t0) : 1) / 1e9L;
         print_summary("shm-ipc (open-loop)", hist, sec, cons_pinned);

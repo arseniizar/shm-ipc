@@ -210,10 +210,10 @@ int main(int argc, char** argv) {
                   << snap.evicted_consumers << k_reset << "\n\n";
 
             frame << k_bold
-                  << "Slot | State    | PID      | Consumed     | Lag (B)    | Ring Fill                 | "
+                  << "Slot | State    | PID      | Consumed     | Lag (B)    | Ring Fill                  | "
                      "HB (ms)\n"
                   << k_reset;
-            frame << "-----+----------+----------+--------------+------------+---------------------------+---"
+            frame << "-----+----------+----------+--------------+------------+-----------------------------+---"
                      "------\n";
 
             for (std::size_t i = 0; i < shm_ipc::k_max_consumers; ++i) {
