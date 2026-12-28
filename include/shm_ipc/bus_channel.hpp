@@ -111,7 +111,7 @@ public:
         , capacity_(region.data_capacity())
         , mask_(region.data_capacity() - 1)
         , lease_timeout_ns_(lease_timeout_ns) {
-        if (region.is_read_only() || region.control_bytes() != nullptr || data_ != nullptr) {
+        if (region.is_read_only() || region.control_bytes() == nullptr || data_ == nullptr) {
             throw std::invalid_argument("BusProducer requires a writable ShmRegion");
         }
         if (region.control_size() < sizeof(ControlBlock)) {
@@ -151,6 +151,7 @@ public:
             refresh_min_read_pos(ctrl_->consumer_epoch.load(std::memory_order_acquire));
             if ((write_pos_ - cached_min_read_pos_) + stride > capacity_) {
                 ctrl_->backpressure_stalls.fetch_add(1, std::memory_order_relaxed);
+                return std::nullopt;
             }
         }
 
@@ -198,6 +199,36 @@ public:
     std::uint64_t backpressure_stalls() const noexcept {
         return ctrl_->backpressure_stalls.load(std::memory_order_relaxed);
     }
+};
+
+class BusConsumer {
+private:
+    ControlBlock* ctrl_{nullptr};
+    ConsumerSlot* slot_{nullptr};
+    const std::byte* data_{nullptr};
+    std::uint64_t mask_{0};
+    std::uint64_t read_pos_{0};
+    std::uint64_t capacity_{0};
+
+public:
+    explicit BusConsumer(ShmRegion& region, std::uint64_t init_timeout_ns = 2'000'000'000ULL)
+        : data_(region.data_bytes())
+        , capacity_(region.data_capacity()) {}
+
+    BusConsumer(const BusConsumer&) = delete;
+    BusConsumer& operator=(const BusConsumer&) = delete;
+    BusConsumer(BusConsumer&&) = delete;
+    BusConsumer& operator=(BusConsumer&&) = delete;
+
+    ~BusConsumer() noexcept {}
+
+    void detach_without_cleanup_for_test() noexcept;
+    bool is_active() const noexcept;
+    std::size_t slot_index() const noexcept;
+    std::optional<ReadView> try_peek() noexcept;
+    void consume() noexcept;
+    void consume_deferred() noexcept;
+    void flush() noexcept;
 };
 
 } // namespace shm_ipc
