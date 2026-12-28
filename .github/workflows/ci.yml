@@ -1,0 +1,37 @@
+name: Linux CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-rt-18-dev cmake ninja-build
+
+      - name: Build and test (ASan + UBSan)
+        run: |
+          cmake -S . -B build-asan -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DSHM_IPC_ENABLE_ASAN=ON -DSHM_IPC_ENABLE_TSAN=OFF
+          cmake --build build-asan
+          ctest --test-dir build-asan --output-on-failure -V
+
+      - name: Build and test (TSan)
+        run: |
+          cmake -S . -B build-tsan -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DSHM_IPC_ENABLE_ASAN=OFF -DSHM_IPC_ENABLE_TSAN=ON
+          cmake --build build-tsan
+          ctest --test-dir build-tsan --output-on-failure -V
+
+      - name: Build and test (Release)
+        run: |
+          cmake -S . -B build-rel -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release -DSHM_IPC_ENABLE_ASAN=OFF -DSHM_IPC_ENABLE_TSAN=OFF
+          cmake --build build-rel
+          ctest --test-dir build-rel --output-on-failure -V
+          ./build-rel/bench_ipc 10000 0 0 1
