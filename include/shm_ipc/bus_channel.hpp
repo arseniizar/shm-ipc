@@ -4,10 +4,9 @@
 #include "shm_ipc/platform.hpp"
 #include "shm_ipc/ring_layout.hpp"
 #include "shm_ipc/shm_region.hpp"
+#include "shm_ipc/types.hpp"
 
 #include <atomic>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
 #include <new>
 #include <optional>
@@ -16,116 +15,154 @@
 
 namespace shm_ipc {
 
+/// @brief Zero-copy writable payload slice inside the ring returned by `BusProducer::try_reserve()`.
+/// Valid until `commit()` or `abort()` is called.
 struct WriteGrant {
+    /// @brief Writable byte slice immediately following the 16-byte `FrameHeader`.
     std::span<std::byte> payload;
-    std::uint64_t seq;
+    /// @brief Sequence number assigned to this frame.
+    FrameSeq seq;
 };
 
+/// @brief Zero-copy read-only payload slice inside the ring returned by `BusConsumer::try_peek()`.
+/// Valid until `consume()` or `consume_deferred()` is called.
 struct ReadView {
+    /// @brief Read-only byte slice immediately following the 16-byte `FrameHeader`.
     std::span<const std::byte> payload;
-    std::uint64_t seq;
-    std::uint32_t flags;
+    /// @brief Sequence number written by the producer.
+    FrameSeq seq;
+    /// @brief Caller-defined flags written by the producer.
+    FrameFlags flags;
 };
 
 namespace detail {
 
-inline const ControlBlock* wait_and_validate_header(const ShmRegion& region, std::uint64_t timeout_ns) {
-    if (region.control_bytes() == nullptr || region.control_size() < sizeof(ControlBlock)) {
+/// @brief Spins until the producer publishes `BusState::Ready` (or throws on timeout) and validates header
+/// layout.
+inline const ControlBlock* wait_and_validate_header(const ShmRegion& region, TimestampNs timeout_ns) {
+    if (region.control_page_ptr() == nullptr || region.control_page_bytes() < sizeof(ControlBlock)) {
         throw std::runtime_error("invalid shared memory control region");
     }
-    const ControlBlock* ctrl = std::launder(reinterpret_cast<const ControlBlock*>(region.control_bytes()));
-    const std::uint64_t deadline = monotonic_time_ns() + timeout_ns;
-    while (ctrl->state.load(std::memory_order_acquire) != k_bus_state_ready) {
-        if (monotonic_time_ns() >= deadline) {
+    const ControlBlock* control_block =
+        std::launder(reinterpret_cast<const ControlBlock*>(region.control_page_ptr()));
+    const TimestampNs deadline_ns = monotonic_time_ns() + timeout_ns;
+
+    // Acquire load pairs with producer's release store of `BusState::Ready` so header fields are visible.
+    while (control_block->state.load(std::memory_order_acquire) != BusState::Ready) {
+        if (monotonic_time_ns() >= deadline_ns) {
             throw std::runtime_error("timed out waiting for shared memory bus initialization");
         }
         cpu_pause();
     }
-    if (ctrl->magic != k_bus_magic) {
+    if (control_block->magic != k_bus_magic) {
         throw std::runtime_error("shared memory bus magic mismatch");
     }
-    if (ctrl->version != k_bus_version) {
+    if (control_block->version != k_bus_version) {
         throw std::runtime_error("shared memory bus protocol version mismatch");
     }
-    if (ctrl->data_capacity != region.data_capacity() || ctrl->max_consumers != k_max_consumers) {
+    if (control_block->ring_capacity_bytes != region.ring_capacity_bytes() ||
+        control_block->max_consumers != k_max_consumers) {
         throw std::runtime_error("shared memory bus layout mismatch");
     }
-    return ctrl;
+    return control_block;
 }
 
 } // namespace detail
 
+/// @brief Single-producer handle for a 1-to-N shared-memory bus.
+/// Initializes `ControlBlock` via placement new and publishes frames via `try_reserve()` -> `commit()` /
+/// `abort()`.
 class BusProducer {
 private:
-    ControlBlock* ctrl_{nullptr};
-    std::byte* data_{nullptr};
-    std::uint64_t capacity_{0};
-    std::uint64_t mask_{0};
-    std::uint64_t write_pos_{0};
-    std::uint64_t cached_min_read_pos_{0};
-    std::uint64_t next_seq_{0};
-    std::uint64_t lease_timeout_ns_{5'000'000'000ULL};
-    std::uint32_t seen_epoch_{0};
-    std::size_t pending_stride_{0};
+    /// @brief Writable pointer to `ControlBlock` at offset 0 of the shared control page.
+    ControlBlock* control_block_{nullptr};
+    /// @brief Writable pointer to the double-mapped data ring `[0..2N)`.
+    std::byte* ring_buffer_{nullptr};
 
-    void refresh_min_read_pos(std::uint32_t epoch) noexcept {
-        const std::uint64_t now = monotonic_time_ns();
-        std::uint64_t max_lag = 0;
+    /// @brief Physical ring capacity `N` in bytes.
+    ByteOffset ring_capacity_bytes_{0};
+    /// @brief Bitmask `N - 1` for fast wraparound (`write_byte_offset_ & ring_index_mask_`).
+    ByteOffset ring_index_mask_{0};
+    /// @brief Producer-local shadow of total published bytes (avoids re-reading shared atomic).
+    ByteOffset write_byte_offset_{0};
+    /// @brief Cached minimum `read_offset` across active consumers (stays hot in producer L1 cache).
+    ByteOffset slowest_consumer_offset_{0};
+
+    /// @brief Next message sequence number to stamp into `FrameHeader`.
+    FrameSeq next_seq_{0};
+    /// @brief Max allowed consumer heartbeat age before eviction (0 disables timeout eviction).
+    TimestampNs lease_timeout_ns_{5'000'000'000ULL};
+    /// @brief Last observed `consumer_epoch`; mismatch triggers immediate slow-consumer refresh.
+    ConsumerEpoch last_consumer_epoch_{0};
+    /// @brief Aligned byte length of the currently reserved frame (0 when no reservation is open).
+    ByteCount reserved_frame_bytes_{0};
+
+    /// @brief Scans all consumer slots, evicts dead/expired consumers via CAS, and updates
+    /// `slowest_consumer_offset_`.
+    void refresh_slowest_consumer(ConsumerEpoch epoch) noexcept {
+        const TimestampNs now_ns = monotonic_time_ns();
+        ByteOffset max_lag_bytes = 0;
         bool has_active = false;
 
         for (std::size_t i = 0; i < k_max_consumers; ++i) {
-            ConsumerSlot& slot = ctrl_->consumers[i];
-            if (slot.state.load(std::memory_order_acquire) != k_slot_active) {
+            ConsumerSlot& slot = control_block_->consumers[i];
+            // Acquire ensures consumer's `pid`, `heartbeat_ns`, and initial `read_offset` are visible.
+            if (slot.state.load(std::memory_order_acquire) != SlotState::Active) {
                 continue;
             }
-            const std::int32_t pid = slot.pid.load(std::memory_order_relaxed);
-            const std::uint64_t hb = slot.heartbeat_ns.load(std::memory_order_relaxed);
+            const ProcessId pid = slot.pid.load(std::memory_order_relaxed);
+            const TimestampNs heartbeat_ns = slot.heartbeat_ns.load(std::memory_order_relaxed);
             const bool dead_pid = !is_process_alive(pid);
-            const bool expired = lease_timeout_ns_ > 0 && now > hb && (now - hb) > lease_timeout_ns_;
+            const bool expired =
+                lease_timeout_ns_ > 0 && now_ns > heartbeat_ns && (now_ns - heartbeat_ns) > lease_timeout_ns_;
 
             if (dead_pid || expired) {
-                std::uint32_t expected = k_slot_active;
-                if (slot.state.compare_exchange_strong(expected, k_slot_free, std::memory_order_acq_rel,
+                SlotState expected = SlotState::Active;
+                // CAS prevents double-counting if the consumer detaches concurrently.
+                if (slot.state.compare_exchange_strong(expected, SlotState::Free, std::memory_order_acq_rel,
                                                        std::memory_order_relaxed)) {
                     slot.pid.store(0, std::memory_order_relaxed);
-                    ctrl_->evicted_consumers.fetch_add(1, std::memory_order_relaxed);
+                    control_block_->evicted_consumers.fetch_add(1, std::memory_order_relaxed);
                 }
                 continue;
             }
 
-            const std::uint64_t r = slot.read_pos.load(std::memory_order_acquire);
-            const std::uint64_t lag = write_pos_ - r;
-            if (!has_active || lag > max_lag) {
-                max_lag = lag;
+            // Acquire pairs with consumer's release store in `consume()` so reads finish before overwrite.
+            const ByteOffset consumer_offset = slot.read_offset.load(std::memory_order_acquire);
+            const ByteOffset lag_bytes = write_byte_offset_ - consumer_offset;
+            if (!has_active || lag_bytes > max_lag_bytes) {
+                max_lag_bytes = lag_bytes;
                 has_active = true;
             }
         }
 
-        cached_min_read_pos_ = has_active ? (write_pos_ - max_lag) : write_pos_;
-        seen_epoch_ = epoch;
+        slowest_consumer_offset_ = has_active ? (write_byte_offset_ - max_lag_bytes) : write_byte_offset_;
+        last_consumer_epoch_ = epoch;
     }
 
 public:
-    explicit BusProducer(ShmRegion& region, std::uint64_t lease_timeout_ns = 5'000'000'000ULL)
-        : data_(region.data_bytes())
-        , capacity_(region.data_capacity())
-        , mask_(region.data_capacity() - 1)
+    /// @brief Placement-constructs `ControlBlock` in `region` and publishes `BusState::Ready`.
+    explicit BusProducer(ShmRegion& region, TimestampNs lease_timeout_ns = 5'000'000'000ULL)
+        : ring_buffer_(region.ring_buffer_ptr())
+        , ring_capacity_bytes_(region.ring_capacity_bytes())
+        , ring_index_mask_(region.ring_capacity_bytes() - 1)
         , lease_timeout_ns_(lease_timeout_ns) {
-        if (region.is_read_only() || region.control_bytes() == nullptr || data_ == nullptr) {
+        if (region.is_read_only() || region.control_page_ptr() == nullptr || ring_buffer_ == nullptr) {
             throw std::invalid_argument("BusProducer requires a writable ShmRegion");
         }
-        if (region.control_size() < sizeof(ControlBlock)) {
+        if (region.control_page_bytes() < sizeof(ControlBlock)) {
             throw std::invalid_argument("control page smaller than ControlBlock");
         }
 
-        ctrl_ = ::new (static_cast<void*>(region.control_bytes())) ControlBlock{};
-        ctrl_->version = k_bus_version;
-        ctrl_->magic = k_bus_magic;
-        ctrl_->data_capacity = capacity_;
-        ctrl_->mask = mask_;
-        ctrl_->max_consumers = static_cast<std::uint32_t>(k_max_consumers);
-        ctrl_->producer_pid = current_pid();
-        ctrl_->state.store(k_bus_state_ready, std::memory_order_release);
+        control_block_ = ::new (static_cast<void*>(region.control_page_ptr())) ControlBlock{};
+        control_block_->version = k_bus_version;
+        control_block_->magic = k_bus_magic;
+        control_block_->ring_capacity_bytes = ring_capacity_bytes_;
+        control_block_->ring_index_mask = ring_index_mask_;
+        control_block_->max_consumers = static_cast<std::uint32_t>(k_max_consumers);
+        control_block_->producer_pid = current_pid();
+        // Release publishes all header fields above before consumers can see `BusState::Ready`.
+        control_block_->state.store(BusState::Ready, std::memory_order_release);
     }
 
     BusProducer(const BusProducer&) = delete;
@@ -133,101 +170,164 @@ public:
     BusProducer(BusProducer&&) = delete;
     BusProducer& operator=(BusProducer&&) = delete;
 
-    std::optional<WriteGrant> try_reserve(std::size_t payload_len, std::uint32_t flags = 0) noexcept {
-        if (payload_len == 0 || payload_len > 0xffffffffULL || pending_stride_ != 0) {
+    /// @brief Reserves a contiguous zero-copy slice of `payload_len` bytes in the ring.
+    /// Returns `std::nullopt` if another reservation is open, `payload_len` is invalid, or the ring is full.
+    std::optional<WriteGrant> try_reserve(ByteCount payload_len, FrameFlags flags = 0) noexcept {
+        if (payload_len == 0 || payload_len > 0xffffffffULL || reserved_frame_bytes_ != 0) {
             return std::nullopt;
         }
-        const std::size_t stride = frame_stride(payload_len);
-        if (stride > capacity_) {
+        const ByteCount frame_bytes = aligned_frame_bytes(payload_len);
+        if (frame_bytes > ring_capacity_bytes_) {
             return std::nullopt;
         }
 
-        const std::uint32_t epoch = ctrl_->consumer_epoch.load(std::memory_order_acquire);
-        if (epoch != seen_epoch_) {
-            refresh_min_read_pos(epoch);
+        const ConsumerEpoch epoch = control_block_->consumer_epoch.load(std::memory_order_acquire);
+        if (epoch != last_consumer_epoch_) {
+            refresh_slowest_consumer(epoch);
         }
 
-        if ((write_pos_ - cached_min_read_pos_) + stride > capacity_) {
-            refresh_min_read_pos(ctrl_->consumer_epoch.load(std::memory_order_acquire));
-            if ((write_pos_ - cached_min_read_pos_) + stride > capacity_) {
-                ctrl_->backpressure_stalls.fetch_add(1, std::memory_order_relaxed);
+        if ((write_byte_offset_ - slowest_consumer_offset_) + frame_bytes > ring_capacity_bytes_) {
+            refresh_slowest_consumer(control_block_->consumer_epoch.load(std::memory_order_acquire));
+            if ((write_byte_offset_ - slowest_consumer_offset_) + frame_bytes > ring_capacity_bytes_) {
+                control_block_->backpressure_stalls.fetch_add(1, std::memory_order_relaxed);
                 return std::nullopt;
             }
         }
 
-        std::byte* slot_ptr = data_ + (write_pos_ & mask_);
-        FrameHeader hdr{static_cast<std::uint32_t>(payload_len), flags, next_seq_};
-        std::memcpy(slot_ptr, &hdr, sizeof(FrameHeader));
-        pending_stride_ = stride;
+        std::byte* frame_ptr = ring_buffer_ + (write_byte_offset_ & ring_index_mask_);
+        FrameHeader frame_header{static_cast<std::uint32_t>(payload_len), flags, next_seq_};
+        std::memcpy(frame_ptr, &frame_header, sizeof(FrameHeader));
+        reserved_frame_bytes_ = frame_bytes;
 
-        return WriteGrant{std::span<std::byte>(slot_ptr + sizeof(FrameHeader), payload_len), next_seq_};
+        return WriteGrant{std::span<std::byte>(frame_ptr + sizeof(FrameHeader), payload_len), next_seq_};
     }
 
+    /// @brief Publishes the currently reserved frame to all consumers via a release store on `write_offset`.
     void commit() noexcept {
-        if (pending_stride_ == 0) {
+        if (reserved_frame_bytes_ == 0) {
             return;
         }
-        write_pos_ += pending_stride_;
-        pending_stride_ = 0;
+        write_byte_offset_ += reserved_frame_bytes_;
+        reserved_frame_bytes_ = 0;
         ++next_seq_;
-        ctrl_->published_frames.store(next_seq_, std::memory_order_relaxed);
-        ctrl_->write_pos.store(write_pos_, std::memory_order_release);
+        control_block_->published_frames.store(next_seq_, std::memory_order_relaxed);
+        // Release ensures FrameHeader + caller payload writes are visible before new `write_offset`.
+        control_block_->write_offset.store(write_byte_offset_, std::memory_order_release);
     }
 
+    /// @brief Cancels the open reservation without advancing `write_offset` or `next_seq_`.
     void abort() noexcept {
-        pending_stride_ = 0;
+        reserved_frame_bytes_ = 0;
     }
 
+    /// @brief Counts consumer slots currently in `SlotState::Active`.
     std::size_t active_consumers() const noexcept {
         std::size_t count = 0;
-        for (std::size_t i{}; i < k_max_consumers; ++i) {
-            if (ctrl_->consumers[i].state.load(std::memory_order_acquire) == k_slot_active) {
+        for (std::size_t i = 0; i < k_max_consumers; ++i) {
+            if (control_block_->consumers[i].state.load(std::memory_order_acquire) == SlotState::Active) {
                 ++count;
             }
         }
         return count;
     }
 
-    std::uint64_t published_frames() const noexcept {
+    /// @brief Returns total committed frames published by this producer.
+    FrameSeq published_frames() const noexcept {
         return next_seq_;
     }
 
+    /// @brief Returns total consumers evicted for dead PID or expired heartbeat lease.
     std::uint64_t evicted_consumers() const noexcept {
-        return ctrl_->evicted_consumers.load(std::memory_order_relaxed);
+        return control_block_->evicted_consumers.load(std::memory_order_relaxed);
     }
 
+    /// @brief Returns total `try_reserve()` calls rejected due to slow-consumer backpressure.
     std::uint64_t backpressure_stalls() const noexcept {
-        return ctrl_->backpressure_stalls.load(std::memory_order_relaxed);
+        return control_block_->backpressure_stalls.load(std::memory_order_relaxed);
     }
 };
 
+/// @brief Independent consumer handle attached to one `ConsumerSlot` on the shared-memory bus.
+/// Reads frames zero-copy via `try_peek()` -> `consume()` (or batched `consume_deferred()` + `flush()`).
 class BusConsumer {
 private:
-    ControlBlock* ctrl_{nullptr};
+    /// @brief Writable pointer to `ControlBlock` (needed to update our slot and `consumer_epoch`).
+    ControlBlock* control_block_{nullptr};
+    /// @brief Direct pointer to the single `ConsumerSlot` claimed by this consumer.
     ConsumerSlot* slot_{nullptr};
-    const std::byte* data_{nullptr};
-    std::uint64_t mask_{0};
-    std::uint64_t read_pos_{0};
-    std::uint64_t capacity_{0};
+    /// @brief Read-only pointer to the double-mapped ring `[0..2N)` (consumers never mutate ring bytes).
+    const std::byte* ring_buffer_{nullptr};
+
+    /// @brief Bitmask `N - 1` for fast wraparound (`read_byte_offset_ & ring_index_mask_`).
+    ByteOffset ring_index_mask_{0};
+    /// @brief Next byte offset to read from the ring.
+    ByteOffset read_byte_offset_{0};
+    /// @brief Consumer-local shadow of producer `write_offset` (avoids cross-core reads during bursts).
+    ByteOffset last_producer_offset_{0};
+
+    /// @brief Local count of finished frames written to `slot_->consumed_frames`.
+    FrameSeq consumed_count_{0};
+    /// @brief Aligned byte length of the frame currently returned by `try_peek()` (0 when idle).
+    ByteCount peeked_frame_bytes_{0};
+    /// @brief Claimed index in `control_block_->consumers[0..7]`.
+    std::size_t slot_index_{0};
+    /// @brief Frames consumed since last heartbeat write (refreshes every 1024 frames).
+    std::uint64_t ops_since_heartbeat_{0};
+    /// @brief If true, destructor releases the slot back to `SlotState::Free` and bumps `consumer_epoch`.
+    bool detach_on_destroy_{true};
+
+    /// @brief Writes `monotonic_time_ns()` to `slot_->heartbeat_ns` and resets `ops_since_heartbeat_`.
+    void update_heartbeat() noexcept {
+        slot_->heartbeat_ns.store(monotonic_time_ns(), std::memory_order_relaxed);
+        ops_since_heartbeat_ = 0;
+    }
 
 public:
-    explicit BusConsumer(ShmRegion& region, std::uint64_t init_timeout_ns = 2'000'000'000ULL)
-        : data_(region.data_bytes())
-        , capacity_(region.data_capacity()) {}
+    /// @brief Waits for `BusState::Ready`, claims one free slot via 3-state CAS, and joins at the stream
+    /// tail.
+    explicit BusConsumer(ShmRegion& region, TimestampNs init_timeout_ns = 2'000'000'000ULL)
+        : ring_buffer_(region.ring_buffer_ptr())
+        , ring_index_mask_{region.ring_capacity_bytes() - 1} {
+        if (region.is_read_only() || region.control_page_ptr() == nullptr || ring_buffer_ == nullptr) {
+            throw std::invalid_argument("BusConsumer requires a writable ShmRegion");
+        }
+        (void)detail::wait_and_validate_header(region, init_timeout_ns);
+        control_block_ = std::launder(reinterpret_cast<ControlBlock*>(region.control_page_ptr()));
+
+        bool claimed = false;
+    };
 
     BusConsumer(const BusConsumer&) = delete;
     BusConsumer& operator=(const BusConsumer&) = delete;
     BusConsumer(BusConsumer&&) = delete;
     BusConsumer& operator=(BusConsumer&&) = delete;
 
-    ~BusConsumer() noexcept {}
+    /// @brief Releases the claimed slot back to `SlotState::Free` unless disabled for crash tests.
+    ~BusConsumer() noexcept;
 
+    /// @brief Disables destructor cleanup so tests can simulate a crashed consumer without killing the
+    /// process.
     void detach_without_cleanup_for_test() noexcept;
+
+    /// @brief Returns true if this consumer's slot is still in `SlotState::Active` (not evicted).
     bool is_active() const noexcept;
+
+    /// @brief Returns the claimed slot index (`0..k_max_consumers - 1`).
     std::size_t slot_index() const noexcept;
+
+    /// @brief Returns a zero-copy `ReadView` of the next unread frame, or `std::nullopt` if empty/peeked.
     std::optional<ReadView> try_peek() noexcept;
+
+    /// @brief Advances `read_byte_offset_`, publishes it with release ordering, and refreshes heartbeat
+    /// periodically.
     void consume() noexcept;
+
+    /// @brief Advances local `read_byte_offset_` only (call `flush()` after a batch to publish to shared
+    /// memory).
     void consume_deferred() noexcept;
+
+    /// @brief Publishes deferred `consumed_count_`, `read_byte_offset_` (release), and heartbeat to shared
+    /// memory.
     void flush() noexcept;
 };
 

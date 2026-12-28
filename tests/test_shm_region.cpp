@@ -42,11 +42,12 @@ int main() {
 
     {
         ShmRegion creator(shm_name, capacity, OpenMode::CreateExclusive, true);
-        SHM_CHECK(creator.control_size() == page);
-        SHM_CHECK(creator.data_capacity() == capacity);
+        SHM_CHECK(creator.control_page_bytes() == page);
+        SHM_CHECK(creator.ring_capacity_bytes() == capacity);
+        SHM_CHECK(creator.mapped_virtual_bytes() == page + 2 * capacity);
         SHM_CHECK(!creator.is_read_only());
-        SHM_CHECK(creator.control_bytes() != nullptr);
-        SHM_CHECK(creator.data_bytes() != nullptr);
+        SHM_CHECK(creator.control_page_ptr() != nullptr);
+        SHM_CHECK(creator.ring_buffer_ptr() != nullptr);
 
         bool dup_threw = false;
         try {
@@ -58,7 +59,7 @@ int main() {
 
         const char payload[] = "WRAP_BOUNDARY_OK";
         constexpr std::size_t k_len = sizeof(payload);
-        std::byte* ring = creator.data_bytes();
+        std::byte* ring = creator.ring_buffer_ptr();
         const std::size_t start_offset = capacity - 6;
 
         std::memcpy(ring + start_offset, payload, k_len);
@@ -70,21 +71,21 @@ int main() {
 
         ShmRegion reader(shm_name, capacity, OpenMode::AttachReadOnly);
         SHM_CHECK(reader.is_read_only());
-        SHM_CHECK(reader.control_bytes() == nullptr);
-        SHM_CHECK(reader.data_bytes() == nullptr);
+        SHM_CHECK(reader.control_page_ptr() == nullptr);
+        SHM_CHECK(reader.ring_buffer_ptr() == nullptr);
 
         const ShmRegion& creader = reader;
-        SHM_CHECK(creader.control_bytes() != nullptr);
-        SHM_CHECK(creader.data_bytes() != nullptr);
-        SHM_CHECK(std::memcmp(creader.data_bytes() + start_offset, payload, k_len) == 0);
-        SHM_CHECK(std::memcmp(creader.data_bytes(), payload + 6, k_len - 6) == 0);
+        SHM_CHECK(creader.control_page_ptr() != nullptr);
+        SHM_CHECK(creader.ring_buffer_ptr() != nullptr);
+        SHM_CHECK(std::memcmp(creader.ring_buffer_ptr() + start_offset, payload, k_len) == 0);
+        SHM_CHECK(std::memcmp(creader.ring_buffer_ptr(), payload + 6, k_len - 6) == 0);
 
         pid_t child = ::fork();
         SHM_CHECK(child >= 0);
         if (child == 0) {
             ShmRegion child_rw(shm_name, capacity, OpenMode::AttachReadWrite);
             const char reply[] = "FROM_CHILD_PROC!";
-            std::memcpy(child_rw.data_bytes() + (capacity - 4), reply, sizeof(reply));
+            std::memcpy(child_rw.ring_buffer_ptr() + (capacity - 4), reply, sizeof(reply));
             ::_exit(0);
         }
 
@@ -97,9 +98,9 @@ int main() {
         SHM_CHECK(std::memcmp(ring, expected_reply + 4, sizeof(expected_reply) - 4) == 0);
 
         ShmRegion moved = std::move(creator);
-        SHM_CHECK(creator.data_bytes() == nullptr);
-        SHM_CHECK(moved.data_bytes() != nullptr);
-        SHM_CHECK(std::memcmp(moved.data_bytes() + (capacity - 4), expected_reply, sizeof(expected_reply)) ==
+        SHM_CHECK(creator.ring_buffer_ptr() == nullptr);
+        SHM_CHECK(moved.ring_buffer_ptr() != nullptr);
+        SHM_CHECK(std::memcmp(moved.ring_buffer_ptr() + (capacity - 4), expected_reply, sizeof(expected_reply)) ==
                   0);
     }
 
