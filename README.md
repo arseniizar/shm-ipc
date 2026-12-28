@@ -106,46 +106,58 @@ Terminal 2 (`1048576` on 16 KiB macOS pages, `262144` on 4 KiB Linux pages):
 
 ## Benchmarks
 
-### Automated Bare-Metal Linux Capture (Ubuntu, Debian, Arch, Fedora)
+Measured on bare-metal x86-64 Linux (`AMD Ryzen 7 5700X`, 8C/16T, 32 MiB shared L3, `Linux 7.3.11-lqx1-1-lqx`, `Virtualization: none`, `clang++ 23.1.7 -O3`), producer pinned to physical core 2 and consumer pinned to physical core 3 (`performance` governor, `pinned=yes`, `256 KiB` ring, `10,000` warmup frames discarded).
 
-Install dependencies on native x86-64 Linux (not WSL2 or a VM):
+![Cross-process 64B open-loop latency percentiles on bare-metal Ryzen 7 5700X](docs/latency_percentiles.png)
 
-Ubuntu / Debian:
+### Open-Loop 64B Latency and Peak Throughput
+
+Paced open-loop (`1,000,000` x 64B @ `500,000 msg/s`) and unpaced peak throughput (`5,000,000` msgs `shm-ipc`, `500,000` msgs `AF_UNIX`):
+
+| Transport | min | p50 | p90 | p99 | p99.9 | p99.99 | Peak Rate |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `AF_UNIX SOCK_STREAM` | `1,080 ns` | `2,272 ns` | `3,104 ns` | `3,520 ns` | `344.1 us` | `622.6 us` | `1.16 M msg/s` |
+| `shm-ipc` (mmap ring) | `73 ns` | `117 ns` | `140 ns` | `166 ns` | `1.06 us` | `28.9 us` | `41.45 M msg/s` |
+| **Speedup** | **14.8x** | **19.4x** | **22.2x** | **21.2x** | **326x** | **21.5x** | **35.7x** |
+
+### 4-Way Ablation and Hardware Counters
+
+Paced (`500,000` x 64B @ `500,000 msg/s`), unpaced peak (`2,000,000` msgs `shm-ipc`, `500,000` `AF_UNIX`), and `perf stat` (`500k @ 500k msg/s`):
+
+| Variant | Paced p50 | Paced p99 | Peak Rate | `cache-misses:u` | Kernel `sys` Time |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `AF_UNIX` baseline | `2,240 ns` | `3,296 ns` | `1.17 M msg/s` | `34,650` (user only) | `1.188 s` |
+| `shm-ipc` no shadow cache | `512 ns` | `592 ns` | `2.16 M msg/s` | `5,271,675` | `0.094 s` |
+| `shm-ipc` no `alignas(64)` | `138 ns` | `176 ns` | `41.52 M msg/s` | `1,852,255` | `0.0009 s` |
+| `shm-ipc` full | `117 ns` | `166 ns` | `41.51 M msg/s` | `1,913,427` | `0.0008 s` |
+
+- Disabling the producer's local shadow cache (`-DSHM_IPC_DISABLE_SHADOW_CACHE`) forces `refresh_slowest_consumer()` on every frame (polling shared `ConsumerSlot` atomics and issuing a `kill(pid, 0)` liveness probe per frame), raising paced p50 by **4.4x** (`117 ns -> 512 ns`), dropping peak throughput by **19.2x** (`41.51 M -> 2.16 M msg/s`), and raising `cache-misses:u` by **2.8x**.
+- Disabling `alignas(64)` (`-DSHM_IPC_DISABLE_CACHE_ALIGN`) places producer and consumer hot fields on shared cache lines, adding **+18%** to paced median latency (`117 ns -> 138 ns`) from false sharing.
+- `perf stat` ran unprivileged (`perf_event_paranoid = 2`), so hardware counters record user-space (`:u`) events only. `AF_UNIX` spends most of its CPU time inside the kernel (`1.188 s sys` vs `0.0008 s sys` for `shm-ipc`, **1,422x** less kernel CPU time).
+
+### Syscall Audit (`strace -c -f`)
+
+Measured across `100,000` messages + `10,000` warmup @ `100,000 msg/s`:
+
+| Transport | Total Syscalls | Hot-Path `read`/`write` | Notes |
+| :--- | :--- | :--- | :--- |
+| `AF_UNIX SOCK_STREAM` | `220,082` | `110,004` / `110,002` | 2 syscalls per message |
+| `shm-ipc` (mmap ring) | `131` | `0` / `0` | Startup `mmap`/`openat`/`ftruncate`, `2` `sched_setaffinity`, `34` periodic `kill(pid, 0)` probes |
+
+### Reproducing Benchmarks
+
+Run the full automated Linux suite (builds all 3 ablation variants, runs `ctest`, paced + peak benchmarks, 4-way ablation, `perf stat`, and `strace -c`):
 
 ```bash
-sudo apt-get update && sudo apt-get install -y clang cmake ninja-build git strace linux-tools-common "linux-tools-$(uname -r)"
+./bench/run_milestone5.sh 2 3
 ```
 
-Arch Linux:
-
-```bash
-sudo pacman -S --needed clang cmake ninja git strace perf
-```
-
-Fedora:
-
-```bash
-sudo dnf install -y clang cmake ninja-build git strace perf
-```
-
-Clone and run the full capture script (auto-selects 2 separate physical cores on the same socket, builds all 3 Release ablation variants, runs `ctest`, open-loop + peak benchmarks, 4-way ablation, `perf stat`, and `strace -c`, and packs everything into `milestone5_out.tar.gz`):
-
-```bash
-git clone https://github.com/arseniizar/shm-ipc.git
-cd shm-ipc
-sudo ./bench/run_milestone5.sh
-```
-
-### Manual Benchmark and Plotting
-
-Run the open-loop 64B comparison (`messages`, `target_rate`, `prod_core`, `cons_core`) and plot the percentile curve:
+Or run a single open-loop comparison and regenerate the percentile chart:
 
 ```bash
 ./build-rel/bench_ipc 1000000 500000 2 3 --csv results.csv
 python3 bench/plot_latency.py results.csv docs/latency_percentiles.png
 ```
-
-Bare-metal Linux x86-64 latency, ablation, and `perf stat` results will be published here once collected (unpinned macOS development runs are omitted).
 
 ## Platform Notes
 

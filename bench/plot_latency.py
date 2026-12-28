@@ -106,17 +106,21 @@ def main() -> None:
                 other_key = "shm_ipc" if key == "af_unix" else "af_unix"
                 other_val = series.get(other_key, {}).get("points", {}).get(target_p, 0)
                 place_above = val >= other_val
-                dy_pts = 10 if place_above else -15
+                dx_pts = 0
+                dy_pts = 11 if place_above else -16
+                if target_p == 99.9:
+                    dx_pts = -18 if place_above else 14
+                    dy_pts = 12 if place_above else -18
                 ax.annotate(
                     f"p{target_p:g}: {format_ns(val)}",
                     xy=(x_pos, max(val, 1)),
-                    xytext=(0, dy_pts),
+                    xytext=(dx_pts, dy_pts),
                     textcoords="offset points",
                     fontsize=8.5,
                     fontweight="bold",
                     color=st["color"],
                     ha="center",
-                    bbox={"boxstyle": "round,pad=0.18", "fc": "#ffffff", "ec": "none", "alpha": 0.85},
+                    bbox={"boxstyle": "round,pad=0.18", "fc": "#ffffff", "ec": "none", "alpha": 0.88},
                 )
 
     tick_percentiles = [0.0, 50.0, 90.0, 99.0, 99.9, 99.99]
@@ -126,6 +130,9 @@ def main() -> None:
     ax.set_xlim(-0.08, percentile_to_x(99.99) + 0.25)
 
     ax.set_yscale("log")
+    all_ys = [max(v, 1) for d in series.values() for p, v in d["points"].items() if p < 100.0]
+    if all_ys:
+        ax.set_ylim(min(all_ys) * 0.55, max(all_ys) * 2.4)
     ax.yaxis.set_major_formatter(FuncFormatter(format_axis_ns))
     ax.set_xlabel("Latency Percentile (HdrHistogram log-tail scale)", fontsize=10.5, labelpad=8)
     ax.set_ylabel("One-Way Latency (log scale)", fontsize=10.5, labelpad=8)
@@ -135,11 +142,12 @@ def main() -> None:
     ax.spines["right"].set_visible(False)
 
     subtitle = args.subtitle or f"Open-loop 64B payloads | core pinning: {pinned_status}"
-    ax.set_title(f"{args.title}\n{subtitle}", fontsize=12, fontweight="bold", pad=12)
+    fig.suptitle(args.title, fontsize=12.5, fontweight="bold", y=0.97)
+    ax.set_title(subtitle, fontsize=9.8, fontweight="normal", color="#475569", pad=10)
     ax.legend(frameon=True, facecolor="#f8fafc", edgecolor="#cbd5e1", fontsize=9.5, loc="upper left")
 
     args.output_png.parent.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout()
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.93])
     fig.savefig(args.output_png, dpi=200)
     print(f"Saved chart to {args.output_png}")
 

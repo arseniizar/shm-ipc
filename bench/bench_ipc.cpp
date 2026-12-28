@@ -118,6 +118,7 @@ void run_shm_bench(shm_ipc::FrameSeq messages, shm_ipc::FrameSeq warmup, shm_ipc
 
     const shm_ipc::FrameSeq total_frames = warmup + messages;
 
+    std::cout.flush();
     const pid_t child = ::fork();
     if (child < 0) {
         throw std::runtime_error("fork failed");
@@ -155,6 +156,7 @@ void run_shm_bench(shm_ipc::FrameSeq messages, shm_ipc::FrameSeq warmup, shm_ipc
             static_cast<long double>(measure_t1 > measure_t0 ? (measure_t1 - measure_t0) : 1) / 1e9L;
         print_summary("shm-ipc (open-loop)", hist, sec, cons_pinned);
         append_csv_rows(csv_path, "shm_ipc", hist, sec, cons_pinned);
+        std::cout.flush();
         ::_exit(0);
     }
 
@@ -204,6 +206,7 @@ void run_unix_socket_bench(shm_ipc::FrameSeq messages, shm_ipc::FrameSeq warmup,
 
     const shm_ipc::FrameSeq total_frames = warmup + messages;
 
+    std::cout.flush();
     const pid_t child = ::fork();
     if (child < 0) {
         ::close(fds[0]);
@@ -233,6 +236,7 @@ void run_unix_socket_bench(shm_ipc::FrameSeq messages, shm_ipc::FrameSeq warmup,
             static_cast<long double>(measure_t1 > measure_t0 ? (measure_t1 - measure_t0) : 1) / 1e9L;
         print_summary("AF_UNIX (open-loop)", hist, sec, cons_pinned);
         append_csv_rows(csv_path, "af_unix", hist, sec, cons_pinned);
+        std::cout.flush();
         ::close(fds[1]);
         ::_exit(0);
     }
@@ -312,7 +316,8 @@ int main(int argc, char** argv) {
         const shm_ipc::TimestampNs interval_ns = target_rate > 0 ? (1'000'000'000ULL / target_rate) : 0;
 
         std::cout << "Running open-loop 64B benchmark: messages=" << messages << ", warmup=" << warmup
-                  << ", target_rate=" << target_rate << " msg/s, mode=" << mode << "\n";
+                  << ", target_rate=" << target_rate << " msg/s, mode=" << mode << "\n"
+                  << std::flush;
         if (mode == "both" || mode == "unix") {
             run_unix_socket_bench(messages, warmup, interval_ns, prod_core, cons_core, csv_path);
         }
