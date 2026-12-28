@@ -68,3 +68,4 @@ function(shm_ipc_add_test name)
 endfunction()
 
 shm_ipc_add_test(shm_region)
+shm_ipc_add_test(bus_channel)
