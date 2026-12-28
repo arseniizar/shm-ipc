@@ -295,7 +295,31 @@ public:
         control_block_ = std::launder(reinterpret_cast<ControlBlock*>(region.control_page_ptr()));
 
         bool claimed = false;
-    };
+        for (std::size_t i{}; i < k_max_consumers; ++i) {
+            SlotState expected = SlotState::Free;
+            if (control_block_->consumers[i].state.compare_exchange_strong(
+                    expected, SlotState::Claiming, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                slot_index_ = i;
+                slot_ = &control_block_->consumers[i];
+                claimed = true;
+                break;
+            }
+        }
+        if (!claimed) {
+            throw std::runtime_error("no free consumer slots available");
+        }
+
+        const ByteOffset start_offset = control_block_->write_offset.load(std::memory_order_acquire);
+        read_byte_offset_ = start_offset;
+        last_producer_offset_ = start_offset;
+
+        slot_->pid.store(current_pid(), std::memory_order_release);
+        slot_->consumed_frames.store(0, std::memory_order_relaxed);
+        slot_->heartbeat_ns.store(monotonic_time_ns(), std::memory_order_relaxed);
+        slot_->read_offset.store(start_offset, std::memory_order_release);
+        slot_->state.store(SlotState::Active, std::memory_order_release);
+        control_block_->consumer_epoch.fetch_add(1, std::memory_order_release);
+    }
 
     BusConsumer(const BusConsumer&) = delete;
     BusConsumer& operator=(const BusConsumer&) = delete;
@@ -303,32 +327,87 @@ public:
     BusConsumer& operator=(BusConsumer&&) = delete;
 
     /// @brief Releases the claimed slot back to `SlotState::Free` unless disabled for crash tests.
-    ~BusConsumer() noexcept;
+    ~BusConsumer() noexcept {
+        if (slot_ != nullptr && detach_on_destroy_) {
+            slot_->state.store(SlotState::Free, std::memory_order_release);
+            slot_->pid.store(0, std::memory_order_relaxed);
+            control_block_->consumer_epoch.fetch_add(1, std::memory_order_release);
+        }
+    };
 
     /// @brief Disables destructor cleanup so tests can simulate a crashed consumer without killing the
     /// process.
-    void detach_without_cleanup_for_test() noexcept;
+    void detach_without_cleanup_for_test() noexcept {
+        detach_on_destroy_ = false;
+    };
 
     /// @brief Returns true if this consumer's slot is still in `SlotState::Active` (not evicted).
-    bool is_active() const noexcept;
+    bool is_active() const noexcept {
+        return slot_->state.load(std::memory_order_acquire) == SlotState::Active;
+    };
 
     /// @brief Returns the claimed slot index (`0..k_max_consumers - 1`).
-    std::size_t slot_index() const noexcept;
+    std::size_t slot_index() const noexcept {
+        return slot_index_;
+    };
 
     /// @brief Returns a zero-copy `ReadView` of the next unread frame, or `std::nullopt` if empty/peeked.
-    std::optional<ReadView> try_peek() noexcept;
+    std::optional<ReadView> try_peek() noexcept {
+        if (peeked_frame_bytes_ != 0) {
+            return std::nullopt;
+        }
+
+        if (read_byte_offset_ == last_producer_offset_) {
+            last_producer_offset_ = control_block_->write_offset.load(std::memory_order_acquire);
+            if (read_byte_offset_ == last_producer_offset_) {
+                update_heartbeat();
+                return std::nullopt;
+            }
+        }
+
+        const std::byte* frame_ptr = ring_buffer_ + (read_byte_offset_ & ring_index_mask_);
+        FrameHeader frame_header{};
+        std::memcpy(&frame_header, frame_ptr, sizeof(FrameHeader));
+        peeked_frame_bytes_ = aligned_frame_bytes(frame_header.payload_len);
+
+        return ReadView{std::span<const std::byte>(frame_ptr + sizeof(FrameHeader), frame_header.payload_len),
+                        frame_header.seq, frame_header.flags};
+    };
 
     /// @brief Advances `read_byte_offset_`, publishes it with release ordering, and refreshes heartbeat
     /// periodically.
-    void consume() noexcept;
+    void consume() noexcept {
+        if (peeked_frame_bytes_ == 0) {
+            return;
+        }
+        read_byte_offset_ += peeked_frame_bytes_;
+        peeked_frame_bytes_ = 0;
+        ++consumed_count_;
+        slot_->consumed_frames.store(consumed_count_, std::memory_order_relaxed);
+        slot_->read_offset.store(read_byte_offset_, std::memory_order_release);
+        if (++ops_since_heartbeat_ >= 1024) {
+            update_heartbeat();
+        }
+    };
 
     /// @brief Advances local `read_byte_offset_` only (call `flush()` after a batch to publish to shared
     /// memory).
-    void consume_deferred() noexcept;
+    void consume_deferred() noexcept {
+        if (peeked_frame_bytes_ == 0) {
+            return;
+        }
+        read_byte_offset_ += peeked_frame_bytes_;
+        peeked_frame_bytes_ = 0;
+        ++consumed_count_;
+    };
 
     /// @brief Publishes deferred `consumed_count_`, `read_byte_offset_` (release), and heartbeat to shared
     /// memory.
-    void flush() noexcept;
+    void flush() noexcept {
+        slot_->consumed_frames.store(consumed_count_, std::memory_order_relaxed);
+        slot_->read_offset.store(read_byte_offset_, std::memory_order_release);
+        update_heartbeat();
+    };
 };
 
 } // namespace shm_ipc
